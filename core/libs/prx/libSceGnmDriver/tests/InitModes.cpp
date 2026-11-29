@@ -68,7 +68,8 @@ constexpr std::uint32_t Header(std::uint32_t opcode, std::uint32_t bodyWords) {
     return 0xc0000000u | ((bodyWords - 1) << 16) | (opcode << 8);
 }
 
-bool WholePackets(const std::array<std::uint32_t, 256>& words) {
+template <std::size_t Words>
+bool WholePackets(const std::array<std::uint32_t, Words>& words) {
     std::size_t at = 0;
     while (at < words.size()) {
         if ((words[at] >> 30) != 3) return false;
@@ -123,6 +124,19 @@ void TestQueries(bool neo) {
         sceGnmLogicalTcaUnitToPhysical_nid_disambig1(2) == 0 && sceGnmLogicalTcaUnitToPhysical_nid_disambig1(9) == 1, "TCA unit map differs");
 }
 
+void TestValidateQueries() {
+    Require(sceGnmValidateDisableDiagnostics_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate disable diagnostics differs");
+    Require(sceGnmValidateDisableDiagnostics2_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate disable diagnostics 2 differs");
+    Require(sceGnmValidateDispatchCommandBuffers_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate dispatch differs");
+    Require(sceGnmValidateDrawCommandBuffers_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate draw differs");
+    Require(sceGnmValidateGetDiagnosticInfo_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate diagnostic info differs");
+    Require(sceGnmValidateGetDiagnostics_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate diagnostics differs");
+    Require(sceGnmValidateGetVersion_nid_disambig1() == 0, "validate version differs");
+    Require(sceGnmValidateOnSubmitEnabled_nid_disambig1() == 0, "validate on-submit differs");
+    Require(sceGnmValidateResetState_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate reset differs");
+    Require(sceGnmValidationRegisterMemoryCheckCallback_nid_disambig1() == static_cast<int>(0x80d13fffu), "validate callback differs");
+}
+
 int RunSelf(const std::filesystem::path& program, const char* mode) {
     const std::string arguments = "\"" + program.string() + "\" " + mode;
 #ifdef _WIN32
@@ -143,6 +157,7 @@ int main(int argc, char** argv) {
             TestHardware350(neo);
             TestContext400(neo);
             TestQueries(neo);
+            TestValidateQueries();
             return 0;
         }
         const auto program = std::filesystem::absolute(argv[0]);
