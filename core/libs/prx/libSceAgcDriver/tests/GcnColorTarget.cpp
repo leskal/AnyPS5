@@ -149,7 +149,17 @@ void FewerFragmentsDecode() {
     Check(Failure([] { Decode(4u, 2u, 0u, true, AddressOf(fmaskMemory)); }).find("supported only with FMASK") != std::string::npos, "a 4-sample 2-fragment GCN color target without COMPRESSION was accepted");
     Check(Failure([] { Decode(4u, 2u, Compression, true, 0u); }).find("has no FMASK address") != std::string::npos, "a compressed 4-sample 2-fragment GCN color target without an FMASK base was accepted");
     Check(Failure([] { Decode(2u, 4u, 0u); }).find("more fragments than samples") != std::string::npos, "a 2-sample 4-fragment GCN color target was accepted");
-    Check(Failure([] { Decode(4u, 1u, FastClear, true, AddressOf(fmaskMemory)); }).find("fast clear (CMASK) is not implemented") != std::string::npos, "a fast-cleared 4-sample 1-fragment GCN color target was accepted");
+    Check(Failure([] { Decode(4u, 1u, FastClear, true, AddressOf(fmaskMemory)); }).find("one fragment and several coverage samples is not implemented") != std::string::npos, "a fast-cleared 4-sample 1-fragment GCN color target was accepted");
+}
+
+void SingleSampleFastClearDecode() {
+    const auto cleared = Decode(1u, 1u, FastClear);
+    Check(cleared.samples == 1u && cleared.coverageSamples == 1u, "a fast-cleared single-sample GCN color target did not decode with one sample");
+    Check(cleared.cmaskAddress == AddressOf(cmaskMemory) && cleared.cmaskBytes == CmaskBytes, "a fast-cleared single-sample GCN color target lost its CMASK address or size");
+    Check(cleared.cmaskFastClear, "a single-sample GCN color target with FAST_CLEAR is not a CMASK fast clear");
+    Check(Decode(1u, 1u, 0u).cmaskAddress == 0u, "a single-sample GCN color target without FAST_CLEAR took a CMASK");
+    Check(Decode(1u, 1u, Compression).cmaskAddress == 0u, "a single-sample GCN color target with only COMPRESSION took a CMASK");
+    Check(Failure([] { Decode(1u, 1u, FastClear, false); }).find("has no CMASK address") != std::string::npos, "a fast-cleared single-sample GCN color target without a CMASK base was accepted");
 }
 
 AgcDriver::Graphics::ColorTarget DecodeMultisampledSlice(std::uint64_t base, std::uint32_t samples, std::uint32_t fragments, std::uint32_t flags, std::uint32_t slice) {
@@ -181,6 +191,8 @@ void MultisampledSlicesDecode() {
     Check(oneFragment.gcnFmaskBytes == Width * Height && oneFragment.fmaskAddress == fmask + 3u * oneFragment.gcnFmaskBytes, "the FMASK of slice 3 of a compressed 4-sample 1-fragment GCN array does not start three FMASK slices past the FMASK base");
     const auto first = DecodeMultisampledSlice(base, 4u, 2u, Compression, 0u);
     Check(first.address == base && first.fmaskAddress == fmask && first.cmaskAddress == cmask, "slice 0 of a 4-sample 2-fragment GCN array does not start at the array, FMASK and CMASK bases");
+    const auto single = DecodeMultisampledSlice(base, 1u, 1u, FastClear, 1u);
+    Check(single.address == base + ColorBytes && single.cmaskAddress == cmask + CmaskBytes && single.cmaskBytes == CmaskBytes, "the CMASK of slice 1 of a fast-cleared single-sample GCN array does not start one CMASK slice past the CMASK base");
 }
 
 std::string FmaskDecompress(std::uint32_t visibleHeight) {
@@ -300,6 +312,7 @@ int main() {
         fmaskMemory = colorMemory + FmaskOffset;
         MultisampledTargetsDecode();
         FewerFragmentsDecode();
+        SingleSampleFastClearDecode();
         MultisampledSlicesDecode();
         PaddedTargetsAreCovered();
         LaterSlicesDecode();
@@ -309,6 +322,6 @@ int main() {
         return 1;
     }
     if (failures != 0) return 1;
-    std::puts("GCN multisampled color targets decode with their CMASK, EQAA and one-fragment targets with their FMASK base and size, and a metadata pass over the visible rows of a padded target is covered");
+    std::puts("GCN multisampled and fast-cleared single-sample color targets decode with their CMASK, EQAA and one-fragment targets with their FMASK base and size, and a metadata pass over the visible rows of a padded target is covered");
     return 0;
 }
