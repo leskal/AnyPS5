@@ -2560,7 +2560,16 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
         const auto clear = find(cx, 0x323 + word + stride);
         color.clearWords[word] = clear == cx.end() ? 0u : clear->second;
     }
-    Require(color.samples > 1u || ((info >> 13u) & 1u) == 0, "PS4 color target fast clear (CMASK) is not implemented");
+    const bool fastClear = (info & 0x2000u) != 0;
+    Require(color.samples > 1u || !fastClear || color.coverageSamples == 1u, "PS4 fast clear (CMASK) of a color target with one fragment and several coverage samples is not implemented");
+    if (color.samples == 1u && fastClear) {
+        color.cmaskAddress = static_cast<std::uint64_t>(read(cx, 0x31f + stride)) << 8u;
+        Require(color.cmaskAddress != 0, "a fast-cleared single-sample GCN color target has no CMASK address");
+        color.cmaskBytes = (static_cast<std::size_t>(read(cx, 0x320 + stride) & 0x3fffu) + 1u) * 128u;
+        color.cmaskAddress += static_cast<std::uint64_t>(slice) * color.cmaskBytes;
+        color.cmaskFastClear = true;
+        GuestMemory::CheckRange(reinterpret_cast<const void*>(color.cmaskAddress), color.cmaskBytes, 256u, true);
+    }
     if (color.samples > 1u && (info & 0x6000u) != 0) {
         color.cmaskAddress = static_cast<std::uint64_t>(read(cx, 0x31f + stride)) << 8u;
         Require(color.cmaskAddress != 0, "a multisampled GCN color target with fast clear or FMASK compression has no CMASK address");

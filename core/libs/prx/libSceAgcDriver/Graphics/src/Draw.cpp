@@ -584,9 +584,7 @@ void requireCmaskCodes(std::uint32_t codes) {
     Require((codes & 1u) == 0, "a CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys, was recorded");
 }
 
-CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::vector<std::uint32_t>& cleared) {
-    const auto address = color.cmaskAddress;
-    const auto bytes = layout.Bytes();
+std::vector<std::byte> readCmaskBytes(std::uint64_t address, std::size_t bytes, std::size_t alignment) {
     const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
     auto* recorder = Recorder::Active();
     if (locked && recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
@@ -602,8 +600,24 @@ CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::v
         }
     }
     std::vector<std::byte> mask(bytes);
-    GuestMemory::Read(address, mask, CmaskLayout::Alignment);
-    const auto uniform = [&](std::byte value) { return std::all_of(mask.begin(), mask.end(), [&](std::byte entry) { return entry == value; }); };
+    GuestMemory::Read(address, mask, alignment);
+    return mask;
+}
+
+bool uniformCmask(const std::vector<std::byte>& mask, std::byte value) {
+    return std::all_of(mask.begin(), mask.end(), [&](std::byte entry) { return entry == value; });
+}
+
+CmaskState readGcnCmask(const ColorTarget& color) {
+    const auto mask = readCmaskBytes(color.cmaskAddress, color.cmaskBytes, 256u);
+    if (uniformCmask(mask, std::byte{0xff})) return CmaskState::Expanded;
+    if (uniformCmask(mask, std::byte{0})) return CmaskState::Cleared;
+    throw std::runtime_error("AGC graphics: a PS4 color target CMASK that is not all fast-cleared (0x0) or all expanded (0xf) is not implemented (the GCN CMASK tile layout is not modeled)");
+}
+
+CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::vector<std::uint32_t>& cleared) {
+    const auto mask = readCmaskBytes(color.cmaskAddress, layout.Bytes(), CmaskLayout::Alignment);
+    const auto uniform = [&](std::byte value) { return uniformCmask(mask, value); };
     if (color.coverageSamples > color.samples) {
         for (std::uint32_t tileY = 0; tileY < layout.TilesY(); ++tileY) {
             for (std::uint32_t tileX = 0; tileX < layout.TilesX(); ++tileX) {
@@ -666,8 +680,44 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     proveCmask(address, bytes, GuestMemory::MarkWritten(address, bytes));
 }
 
+void storeGcnClearTexels(const ColorTarget& color, const std::array<std::byte, 16>& texel) {
+    StorageTexture::FlushPending(color.address, color.bytes, nullptr, "fast-clear materialization");
+    const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes, color.pipeBankXor);
+    Require(surface.Bytes() == color.bytes, "CMASK fast clear over a PS4 color target whose layout differs from its surface");
+    std::vector<std::byte> texels(surface.Bytes());
+    GuestMemory::Read(color.address, texels, surface.Alignment());
+    for (std::uint32_t y = 0; y < color.extent.height; ++y) {
+        for (std::uint32_t x = 0; x < color.extent.width; ++x) std::memcpy(texels.data() + surface.Offset(x, y), texel.data(), color.elementBytes);
+    }
+    GuestMemory::Write(color.address, texels, surface.Alignment());
+}
+
+bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
+    Require(color.samples == 1u && color.coverageSamples == 1u && color.mipCount == 1u, "a PS4 CMASK fast clear of a multisampled, coverage-sampled or mipmapped color target on the single-sample path");
+    const auto bytes = color.cmaskBytes;
+    if (cmaskProved(color.cmaskAddress, bytes)) return false;
+    const auto collected = GuestMemory::CollectWrites(color.cmaskAddress, bytes);
+    if (readGcnCmask(color) == CmaskState::Expanded) {
+        proveCmask(color.cmaskAddress, bytes, collected);
+        return false;
+    }
+    Require(color.dccAddress == 0, "CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys");
+    const auto texel = clearTexel(color, DccKeys::ClearRegister);
+    const char* refusal = nullptr;
+    const bool filled = resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
+    if (!filled) {
+        storeGcnClearTexels(color, texel);
+        if (resident != nullptr) resident->Refresh();
+    }
+    const std::vector<std::byte> expanded(bytes, std::byte{0xff});
+    GuestMemory::Write(color.cmaskAddress, expanded, 256u);
+    proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+    return filled;
+}
+
 bool materializeCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     if (color.cmaskAddress == 0) return false;
+    if (ColorTileModeIsGcn(color.tileMode)) return materializeGcnCmaskClear(color, resident);
     if (context.detiler != nullptr) requireCmaskCodes(context.detiler->CmaskErrors());
     const CmaskLayout layout(color.extent.width, color.extent.height);
     const auto bytes = layout.Bytes();
@@ -4200,7 +4250,8 @@ const char* targetObligation(const Context& context, const State& state, std::sp
         if (const auto* owed = DepthPlanesObligation(context.device, color.MemoryAddress(), color.bytes)) return owed;
         if (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes)) continue;
         std::vector<std::uint32_t> cleared;
-        if (readCmask(color, CmaskLayout(color.extent.width, color.extent.height), cleared) != CmaskState::Expanded) return "a CMASK clear";
+        const auto cmask = ColorTileModeIsGcn(color.tileMode) ? readGcnCmask(color) : readCmask(color, CmaskLayout(color.extent.width, color.extent.height), cleared);
+        if (cmask != CmaskState::Expanded) return "a CMASK clear";
     }
     return repeatedDepth ? DepthTargetObligation(context, *state.depth, state.depthWrite) : nullptr;
 }

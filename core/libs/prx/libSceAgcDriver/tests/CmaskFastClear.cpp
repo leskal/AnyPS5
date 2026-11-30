@@ -181,6 +181,39 @@ void oneFragment(AgcDriver::VulkanDevice& device) {
     expect(device, color, [](std::uint32_t, std::uint32_t) { return Stale; }, "a one-fragment target with CMASK codes 0xc and 0xf eliminated");
 }
 
+void gcnPrepare(const ColorTarget& color, std::uint8_t code, std::optional<std::uint8_t> last = std::nullopt) {
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    StorageTexture::FlushPending(color.address, Surface.size(), nullptr, "test");
+    std::vector<std::byte> stale(Surface.size());
+    for (std::size_t offset = 0; offset < stale.size(); offset += 4) std::memcpy(stale.data() + offset, &Stale, 4);
+    AgcDriver::GuestMemory::Write(color.address, stale);
+    std::vector<std::byte> mask(Cmask.size(), std::byte{0xff});
+    std::fill_n(mask.begin(), color.cmaskBytes, std::byte{code});
+    if (last.has_value()) mask[color.cmaskBytes - 1u] = std::byte{*last};
+    AgcDriver::GuestMemory::Write(color.cmaskAddress, mask);
+}
+
+void gcn(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::GcnLinear);
+    color.cmaskBytes = 128;
+    gcnPrepare(color, 0x00);
+    draw(device, color, {{0, 0}, {20, Height}});
+    expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Clear; }, "fast-cleared PS4 target drawn over its left part");
+    draw(device, color, {{40, 0}, {Width - 40, Height}});
+    expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 || x >= 40 ? Drawn : Clear; }, "fast-cleared PS4 target drawn again over its right part");
+    gcnPrepare(color, 0x00);
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return Clear; }, "fast-cleared PS4 target eliminated without a draw");
+    gcnPrepare(color, 0xff);
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return Stale; }, "expanded PS4 target eliminated");
+    gcnPrepare(color, 0x00, 0xff);
+    expectRefused([&] { eliminate(device, color); }, "is not all fast-cleared (0x0) or all expanded (0xf) is not implemented", "a partly fast-cleared PS4 target");
+    gcnPrepare(color, 0x33);
+    expectRefused([&] { eliminate(device, color); }, "is not all fast-cleared (0x0) or all expanded (0xf) is not implemented", "a PS4 target with CMASK code 3 in every tile");
+    gcnPrepare(color, 0xff);
+}
+
 }
 
 int main() {
@@ -202,6 +235,7 @@ int main() {
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
         unknownCode(*device);
         oneFragment(*device);
+        gcn(*device);
         device->WaitIdle();
         device.reset();
         {
@@ -209,7 +243,7 @@ int main() {
             mutation.Remove(SurfaceStorage.data());
             mutation.Remove(Cmask.data());
         }
-        std::cout << "CMASK fast clear draw and eliminate tests passed\n";
+        std::cout << "CMASK fast clear draw and eliminate tests passed, PS5 and PS4\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -1,0 +1,9 @@
+# libSceAgcDriver
+
+## change [PS4 (GCN) multisampled color targets]
+
+- [PS4 (GCN) multisampled color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver, PS4) - not checked on a console. A 2, 4 or 8-sample target is host-resident, as on the AGC path, including EQAA (2 or 4 fragments, with COMPRESSION and an FMASK base) and one-fragment targets. FMASK contents are not modeled: it is guarded, never written, over CB_COLOR_FMASK_SLICE tile max + 1 times 64 pixels of 2 bits per sample for 2 fragments, 4 for 4 and 1 bit for 8 samples for one fragment, as in [addrlib](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.2.8/src/amd/addrlib/src/r800/siaddrlib.cpp#L3211-3301). With FAST_CLEAR or COMPRESSION, a target storing 2 or more fragments takes its CMASK (CMASK_SLICE tile max + 1 times 128 bytes) for fast clears. More fragments than samples, more than 8 samples and a one-fragment fast clear throw. A CB metadata pass may cover only the visible rows and columns of a GCN target its tile mode pads.
+
+## add Functional
+
+- [PS4 (GCN) single-sample CMASK fast clears](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp) (libSceAgcDriver, PS4) - not checked on a console. With CB_COLOR_INFO FAST_CLEAR, a single-sample GCN target takes its CMASK at CB_COLOR_CMASK, CMASK_SLICE tile max + 1 times 128 bytes for each slice, as a multisampled one does. Only a CMASK in one state is modeled: every byte 0x00 (all tiles fast-cleared) or 0xff (all expanded), the codes the AGC single-sample path reads. At the first draw into the target or its fast-clear eliminate, a cleared CMASK stores `CB_COLOR_CLEAR_WORD` into every texel and the CMASK is then stored as 0xff, as on the AGC path. Any other CMASK throws, because the GCN order of CMASK tiles (addrlib's addressing for each pipe configuration) is not modeled. A one-fragment target with several coverage samples still throws. MediEvil (CUSA12982) reaches this decode.
