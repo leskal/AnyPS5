@@ -182,7 +182,9 @@ void AuditHostFiles(const std::string& root) {
 }
 
 bool VolumeHoldsExtendedAttributes() {
-    const auto volume = std::filesystem::absolute(std::filesystem::current_path()).root_path().wstring();
+    const auto directory = std::filesystem::absolute(std::filesystem::current_path()).wstring();
+    std::wstring volume(MAX_PATH + 1, L'\0');
+    Require(GetVolumePathNameW(directory.c_str(), volume.data(), static_cast<DWORD>(volume.size())) != 0, "GetVolumePathNameW failed");
     DWORD flags = 0;
     Require(GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) != 0, "GetVolumeInformationW failed");
     return (flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES) != 0;
