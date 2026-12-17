@@ -99,6 +99,7 @@ void testStatePackets() {
     stream.Raw(0x2f, {7u}, false, true);
     stream.Raw(0x2a, {3u}, false, true);
     stream.State(0x79, 0x243, {6u});
+    stream.State(0x68, 0x102, {0xabab0102u, 0xcdcd0103u});
     stream.Run(0);
     const auto queue = DriverTestAccess::Queue(0);
     check(queue.context.at(0x10) == 0x11110010u && queue.context.at(0x11) == 0x22220011u && queue.context.at(0x12) == 0x33330012u && queue.context.at(0x13) == 0x44440013u, "context registers differ");
@@ -108,6 +109,7 @@ void testStatePackets() {
     check(queue.indexBufferSize.has_value() && *queue.indexBufferSize == 12345u, "index buffer size differs");
     check(queue.indexBase == ((std::uint64_t{1} << 32u) | 0x2000u), "index base differs");
     check(queue.instanceCount == 7u, "instance count differs");
+    check(queue.config.at(0x102) == 0xabab0102u && queue.config.at(0x103) == 0xcdcd0103u, "config registers differ");
     check(queue.indexType == 2u, "the index type written by register 0x243 after INDEX_TYPE differs");
 }
 
