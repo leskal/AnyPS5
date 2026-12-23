@@ -4703,7 +4703,8 @@ void Recorder::KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, cons
 bool Recorder::KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest) {
     const auto found = indexRanges.find({address, use, bytes});
     if (found == indexRanges.end()) return false;
-    if (found->second.registryGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix() || !GuestMemory::UnchangedSince(address, bytes, found->second.generation)) {
+    const bool sameRegistry = found->second.registryGeneration == GuestAllocations::GuestAllocationsGeneration_nid_postfix() || ((GuestMemory::ForgetSerial() & 1u) == 0 && GuestMemory::ForgetStamp(address, bytes) <= found->second.forgetStamp);
+    if (!sameRegistry || !GuestMemory::UnchangedSince(address, bytes, found->second.generation)) {
         indexRangeRecency.erase(found->second.recent);
         indexRanges.erase(found);
         return false;
@@ -4717,6 +4718,7 @@ bool Recorder::KnownHighestIndex(std::uint64_t address, std::size_t bytes, Snaps
 void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest) {
     Require(use != SnapshotUse::Storage && use != SnapshotUse::Vertex, "a highest index belongs to an index buffer");
     if (generation == 0) return;
+    const auto forgetStamp = GuestMemory::ForgetStamp(address, bytes);
     const DrawSnapshotKey key{address, use, bytes};
     if (const auto found = indexRanges.find(key); found != indexRanges.end()) {
         indexRangeRecency.erase(found->second.recent);
@@ -4728,7 +4730,7 @@ void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, Snapsh
     }
     indexRangeRecency.push_back(key);
     try {
-        indexRanges.emplace(key, IndexRange{generation, registryGeneration, std::prev(indexRangeRecency.end()), highest, lowest});
+        indexRanges.emplace(key, IndexRange{generation, registryGeneration, forgetStamp, std::prev(indexRangeRecency.end()), highest, lowest});
     } catch (...) {
         indexRangeRecency.pop_back();
         throw;
@@ -4793,6 +4795,7 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     ensureOpen();
     const auto end = address + bytes;
     open->writes.emplace_back(address, end);
+    open->writeMask.add(address, end);
     open->writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, end)) published = nullptr;
     open->writeValues.push_back(static_cast<std::int16_t>(value));
@@ -4824,6 +4827,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     // when the batch finishes, and the hook must sync for a CPU read until then). The generation
     // moves as well, so a poller re-consults the label table for a completion label.
     batch.writes.emplace_back(address, address + bytes);
+    batch.writeMask.add(address, address + bytes);
     batch.writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
     batch.writeValues.push_back(-1);
@@ -4950,6 +4954,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
 }
 
 bool Recorder::overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end) {
+    if (!batch.writeMask.mayOverlap(address, end)) return false;
     for (const auto& [begin, finish] : batch.writes) {
         if (address < finish && begin < end) return true;
     }
@@ -4972,6 +4977,7 @@ bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) co
     if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return false;
     const auto end = address + bytes;
     const auto stores = [&](const Batch& batch) {
+        if (!batch.writeMask.mayOverlap(address, end)) return false;
         for (std::size_t index = 0; index < batch.writes.size(); ++index) {
             if (batch.writeValues[index] != ReachValue && address < batch.writes[index].second && batch.writes[index].first < end) return true;
         }
@@ -5001,11 +5007,13 @@ std::uint64_t Recorder::PendingWriterSerial(std::uint64_t address, std::size_t b
     if (bytes == 0) return 0;
     const auto end = address + bytes;
     const auto writes = [&](const Batch& batch) {
-        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
-            const auto& [begin, finish] = batch.writes[index];
-            if (address >= finish || begin >= end) continue;
-            if (index < batch.writeNotes.size() && std::find(exceptNotes.begin(), exceptNotes.end(), batch.writeNotes[index]) != exceptNotes.end()) continue;
-            return true;
+        if (batch.writeMask.mayOverlap(address, end)) {
+            for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+                const auto& [begin, finish] = batch.writes[index];
+                if (address >= finish || begin >= end) continue;
+                if (index < batch.writeNotes.size() && std::find(exceptNotes.begin(), exceptNotes.end(), batch.writeNotes[index]) != exceptNotes.end()) continue;
+                return true;
+            }
         }
         return readOverlap(batch, address, end, ReadKind::AddressBased).has_value();
     };

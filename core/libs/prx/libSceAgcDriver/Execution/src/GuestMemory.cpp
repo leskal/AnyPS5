@@ -1538,14 +1538,20 @@ struct WriteTracker {
     static constexpr std::size_t CoarseBlocks = 64;
     static constexpr std::size_t LeafBlocks = std::size_t{1} << 16;
     struct Leaf {
-        std::array<std::uint64_t, LeafBlocks> blocks{};
-        std::array<std::uint64_t, LeafBlocks> cpuBlocks{};
-        std::array<std::uint64_t, LeafBlocks / CoarseBlocks> coarseBlocks{};
+        std::array<std::atomic<std::uint64_t>, LeafBlocks> blocks{};
+        std::array<std::atomic<std::uint64_t>, LeafBlocks> cpuBlocks{};
+        std::array<std::atomic<std::uint64_t>, LeafBlocks / CoarseBlocks> coarseBlocks{};
 #ifdef _WIN32
         std::array<std::uint64_t, LeafBlocks> hintBlocks{};
 #endif
     };
-    std::vector<std::unique_ptr<Leaf>> leaves;
+    std::unique_ptr<std::atomic<Leaf*>[]> leaves;
+    std::size_t leafCount = 0;
+    std::atomic<const std::atomic<Leaf*>*> leafTable{nullptr};
+    std::atomic<bool> initializedAtomic{false};
+    std::atomic<bool> watchedAtomic{false};
+    std::atomic<std::uint64_t> maxRefusedGeneration{0};
+    std::atomic<bool> hasUnstampedStores{false};
 #ifdef _WIN32
     std::uintptr_t base = 0;
     std::size_t size = 0;
@@ -1559,6 +1565,7 @@ struct WriteTracker {
     // walk of its range and re-upload at every use of the epoch.
     std::atomic<std::uint64_t> generation{1};
     std::atomic<std::uint64_t> stable{1};
+    std::atomic<std::uint32_t> activeLocks{0};
     std::vector<void*> pages;
     struct Memo {
         std::uintptr_t begin = 0;
@@ -1609,18 +1616,28 @@ struct WriteTracker {
         GuestArena::GuestArenaRange_nid_postfix(&base, &size);
         watched = size != 0 && GuestArena::GuestArenaWriteWatched_nid_postfix();
         if (!watched) return;
-        leaves.resize((size / WriteBlockBytes + LeafBlocks) / LeafBlocks);
+        leafCount = (size / WriteBlockBytes + LeafBlocks) / LeafBlocks;
+        leaves = std::make_unique<std::atomic<Leaf*>[]>(leafCount);
         coverage.Initialize(base, size, std::getenv("APS5_NO_COVERAGE_SUMMARY") == nullptr);
         pages.resize(1u << 16);
         GuestArena::GuestArenaSetPrivateMappingObserver_nid_postfix(&watchPrivateMapping);
 #else
         watched = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
-        if (watched) leaves.resize(LeafCount);
+        if (watched) {
+            leafCount = LeafCount;
+            leaves = std::make_unique<std::atomic<Leaf*>[]>(leafCount);
+        }
 #endif
-        if (!watched) return;
-        observationLeafCount = leaves.size();
+        if (!watched) {
+            initializedAtomic.store(true, std::memory_order_release);
+            return;
+        }
+        observationLeafCount = leafCount;
         observationLeaves = std::make_unique<std::atomic<ObservationLeaf*>[]>(observationLeafCount);
+        watchedAtomic.store(true, std::memory_order_release);
+        leafTable.store(leaves.get(), std::memory_order_release);
         observationTable.store(observationLeaves.get(), std::memory_order_release);
+        initializedAtomic.store(true, std::memory_order_release);
     }
 
     bool inObservationRange(std::uint64_t first, std::uint64_t stop) const {
@@ -1912,8 +1929,12 @@ struct WriteTracker {
     }
 
     Leaf& leafFor(std::uint64_t block) {
-        auto& leaf = leaves[block / LeafBlocks];
-        if (leaf == nullptr) leaf = std::make_unique<Leaf>();
+        auto& slot = leaves[block / LeafBlocks];
+        auto* leaf = slot.load(std::memory_order_relaxed);
+        if (leaf == nullptr) {
+            leaf = new Leaf();
+            slot.store(leaf, std::memory_order_release);
+        }
         return *leaf;
     }
 
@@ -1923,21 +1944,24 @@ struct WriteTracker {
     }
 
     std::uint64_t hintOf(std::uint64_t block) const {
-        const auto& leaf = leaves[block / LeafBlocks];
+        const auto* leaf = leaves[block / LeafBlocks].load(std::memory_order_relaxed);
         return leaf != nullptr ? leaf->hintBlocks[block % LeafBlocks] : 0;
     }
 #endif
 
     std::uint64_t stampOf(std::uint64_t block) const {
-        const auto& leaf = leaves[block / LeafBlocks];
-        return leaf != nullptr ? leaf->blocks[block % LeafBlocks] : 0;
+        const auto* leaf = leaves[block / LeafBlocks].load(std::memory_order_relaxed);
+        return leaf != nullptr ? leaf->blocks[block % LeafBlocks].load(std::memory_order_relaxed) : 0;
     }
 
     static constexpr std::size_t UnstampedSlots = 1u << 16;
     std::vector<std::uint64_t> unstampedStores;
 
     void noteUnstampedStore(std::uint64_t address, std::uint64_t end) {
-        if (unstampedStores.empty()) unstampedStores.assign(UnstampedSlots, 0);
+        if (unstampedStores.empty()) {
+            unstampedStores.assign(UnstampedSlots, 0);
+            hasUnstampedStores.store(true, std::memory_order_release);
+        }
         const auto first = address / WriteBlockBytes;
         const auto last = (end - 1) / WriteBlockBytes;
         if (last - first >= UnstampedSlots) {
@@ -1967,28 +1991,87 @@ struct WriteTracker {
         end = std::min<std::uint64_t>(end, LeafCount * LeafBlocks * WriteBlockBytes);
 #endif
         if (address >= end) return newest;
-        for (auto block = blockOf(address); block <= blockOf(end - 1); ++block) newest = std::max(newest, stampOf(block));
+        return std::max(newest, newestStampAtomic(leaves.get(), blockOf(address), blockOf(end - 1)));
+    }
+
+    std::uint64_t newestStampAtomic(const std::atomic<Leaf*>* table, std::uint64_t first, std::uint64_t last) const {
+        std::uint64_t newest = 0;
+        while (first <= last) {
+            const auto index = first / LeafBlocks;
+            const auto* leaf = table[index].load(std::memory_order_acquire);
+            if (leaf == nullptr) {
+                first = (index + 1) * LeafBlocks;
+                continue;
+            }
+            const auto end = std::min<std::uint64_t>(last + 1, (first / CoarseBlocks + 1) * CoarseBlocks);
+            if (end - first == CoarseBlocks) {
+                const auto coarse = leaf->coarseBlocks[(first % LeafBlocks) / CoarseBlocks].load(std::memory_order_acquire);
+                if (coarse <= newest) {
+                    first = end;
+                    continue;
+                }
+                newest = coarse;
+                first = end;
+                continue;
+            }
+            for (auto block = first; block < end; ++block) {
+                newest = std::max(newest, leaf->blocks[block % LeafBlocks].load(std::memory_order_acquire));
+            }
+            first = end;
+        }
         return newest;
     }
 
     std::uint64_t coarseStampOf(std::uint64_t block) const {
-        const auto& leaf = leaves[block / LeafBlocks];
-        return leaf != nullptr ? leaf->coarseBlocks[(block % LeafBlocks) / CoarseBlocks] : 0;
+        const auto* leaf = leaves[block / LeafBlocks].load(std::memory_order_relaxed);
+        return leaf != nullptr ? leaf->coarseBlocks[(block % LeafBlocks) / CoarseBlocks].load(std::memory_order_relaxed) : 0;
     }
 
-    bool unchanged(std::uint64_t first, std::uint64_t last, std::uint64_t since) const {
-        if (first == last) return stampOf(first) <= since;
-        const auto newer = [since](std::uint64_t stamp) { return stamp > since; };
+    bool unchangedAtomic(const std::atomic<Leaf*>* table, std::uint64_t first, std::uint64_t last, std::uint64_t since) const {
+        if (first == last) {
+            const auto* leaf = table[first / LeafBlocks].load(std::memory_order_acquire);
+            return leaf == nullptr || leaf->blocks[first % LeafBlocks].load(std::memory_order_acquire) <= since;
+        }
         while (first <= last) {
-            const auto& leaf = leaves[first / LeafBlocks];
+            const auto index = first / LeafBlocks;
+            const auto* leaf = table[index].load(std::memory_order_acquire);
             if (leaf == nullptr) {
-                first = (first / LeafBlocks + 1) * LeafBlocks;
+                first = (index + 1) * LeafBlocks;
                 continue;
             }
             const auto end = std::min<std::uint64_t>(last + 1, (first / CoarseBlocks + 1) * CoarseBlocks);
-            if (end - first < CoarseBlocks || coarseStampOf(first) > since) {
-                const auto begin = leaf->blocks.begin() + first % LeafBlocks;
-                if (std::any_of(begin, begin + (end - first), newer)) return false;
+            if (end - first < CoarseBlocks || leaf->coarseBlocks[(first % LeafBlocks) / CoarseBlocks].load(std::memory_order_acquire) > since) {
+                for (auto block = first; block < end; ++block) {
+                    if (leaf->blocks[block % LeafBlocks].load(std::memory_order_acquire) > since) return false;
+                }
+            }
+            first = end;
+        }
+        return true;
+    }
+
+    bool unchanged(std::uint64_t first, std::uint64_t last, std::uint64_t since) const {
+        return unchangedAtomic(leaves.get(), first, last, since);
+    }
+
+    bool cpuAndStoredUnchangedAtomic(const std::atomic<Leaf*>* table, std::uint64_t first, std::uint64_t last, std::uint64_t since) const {
+        if (first == last) {
+            const auto* leaf = table[first / LeafBlocks].load(std::memory_order_acquire);
+            if (leaf == nullptr) return true;
+            const auto slot = first % LeafBlocks;
+            return leaf->blocks[slot].load(std::memory_order_acquire) <= since && leaf->cpuBlocks[slot].load(std::memory_order_acquire) <= since;
+        }
+        while (first <= last) {
+            const auto index = first / LeafBlocks;
+            const auto* leaf = table[index].load(std::memory_order_acquire);
+            if (leaf == nullptr) {
+                first = (index + 1) * LeafBlocks;
+                continue;
+            }
+            const auto end = std::min<std::uint64_t>(last + 1, (index + 1) * LeafBlocks);
+            for (auto block = first; block < end; ++block) {
+                const auto slot = block % LeafBlocks;
+                if (leaf->blocks[slot].load(std::memory_order_acquire) > since || leaf->cpuBlocks[slot].load(std::memory_order_acquire) > since) return false;
             }
             first = end;
         }
@@ -1996,8 +2079,8 @@ struct WriteTracker {
     }
 
     std::uint64_t cpuStampOf(std::uint64_t block) const {
-        const auto& leaf = leaves[block / LeafBlocks];
-        return leaf != nullptr ? leaf->cpuBlocks[block % LeafBlocks] : 0;
+        const auto* leaf = leaves[block / LeafBlocks].load(std::memory_order_relaxed);
+        return leaf != nullptr ? leaf->cpuBlocks[block % LeafBlocks].load(std::memory_order_relaxed) : 0;
     }
 
     bool storedOver(std::uint64_t address, std::uint64_t end, std::uint64_t generation, bool walked, bool storesOnly = false) const {
@@ -2126,11 +2209,16 @@ struct WriteTracker {
         const bool stored = kind != StampKind::ImportWindow;
         auto& leaf = leafFor(block);
         if (stored) {
-            leaf.blocks[block % LeafBlocks] = stampGeneration;
-            auto& coarse = leaf.coarseBlocks[(block % LeafBlocks) / CoarseBlocks];
-            coarse = std::max(coarse, stampGeneration);
+            const auto slot = block % LeafBlocks;
+            auto& coarse = leaf.coarseBlocks[slot / CoarseBlocks];
+            if (coarse.load(std::memory_order_relaxed) < stampGeneration) coarse.store(stampGeneration, std::memory_order_release);
+            auto& entry = leaf.blocks[slot];
+            if (entry.load(std::memory_order_relaxed) < stampGeneration) entry.store(stampGeneration, std::memory_order_release);
         }
-        if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
+        if (cpu) {
+            auto& cpuEntry = leaf.cpuBlocks[block % LeafBlocks];
+            if (cpuEntry.load(std::memory_order_relaxed) < stampGeneration) cpuEntry.store(stampGeneration, std::memory_order_release);
+        }
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
     }
 };
@@ -2148,22 +2236,28 @@ public:
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         if (!profile) {
             lock.lock();
+            tracker.activeLocks.fetch_add(1, std::memory_order_acq_rel);
             return;
         }
         if (!lock.try_lock()) {
             trackerWaits.fetch_add(1, std::memory_order_relaxed);
             lock.lock();
         }
+        tracker.activeLocks.fetch_add(1, std::memory_order_acq_rel);
         trackerAcquisitions.fetch_add(1, std::memory_order_relaxed);
     }
     ~TrackerLock() {
-        if (lock.owns_lock()) publish();
+        if (lock.owns_lock()) {
+            publish();
+            tracker.activeLocks.fetch_sub(1, std::memory_order_release);
+        }
     }
     TrackerLock(const TrackerLock&) = delete;
     TrackerLock& operator=(const TrackerLock&) = delete;
 
     void Unlock() {
         publish();
+        tracker.activeLocks.fetch_sub(1, std::memory_order_release);
         lock.unlock();
     }
 
@@ -2172,11 +2266,13 @@ public:
     }
 
     void Suspend() {
+        tracker.activeLocks.fetch_sub(1, std::memory_order_release);
         lock.unlock();
     }
 
     void Resume() {
         lock.lock();
+        tracker.activeLocks.fetch_add(1, std::memory_order_acq_rel);
     }
 
     class Suspension {
@@ -2219,7 +2315,7 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
     ++tracker.generation;
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
-        if (const auto& leaf = tracker.leaves[block / WriteTracker::LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % WriteTracker::LeafBlocks] = 0;
+        if (auto* leaf = tracker.leaves[block / WriteTracker::LeafBlocks].load(std::memory_order_relaxed); leaf != nullptr) leaf->hintBlocks[block % WriteTracker::LeafBlocks] = 0;
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
     }
@@ -2355,7 +2451,10 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
     if (everyWrite) pagesOf(&GuestArena::GuestArenaCollectWritesSkippingRefused_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     pagesOf(&GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
-    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) { tracker.refused[tracker.blockOf(page)] = generation; });
+    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) {
+        tracker.refused[tracker.blockOf(page)] = generation;
+        if (tracker.maxRefusedGeneration.load(std::memory_order_relaxed) < generation) tracker.maxRefusedGeneration.store(generation, std::memory_order_release);
+    });
 }
 #endif
 
@@ -2851,10 +2950,14 @@ std::uint64_t CollectPrefetchWalks() {
 }
 
 namespace {
+constexpr std::size_t ProofBlockBytes = 65536;
+constexpr std::size_t ProofSlotCount = 1024;
 std::atomic<std::uint64_t> proofSerial{1};
 std::atomic<std::uint64_t> sharedStores{0};
 std::atomic<std::uint64_t> guestSignalSerial{1};
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(StoreSite::Count)> storeSiteBumps{};
+std::atomic<std::uint64_t> wideProof{1};
+std::array<std::atomic<std::uint64_t>, ProofSlotCount> proofSlots{};
 thread_local bool proofThread = false;
 struct OwnProofBreaksSlot {};
 
@@ -2869,6 +2972,17 @@ void noteStoreOver(std::uint64_t address, std::size_t bytes, StoreSite site) {
 }
 
 void breakProofSerial() {
+    wideProof.fetch_add(1, std::memory_order_acq_rel);
+    proofSerial.fetch_add(1, std::memory_order_acq_rel);
+    HostThreadSlot<std::uint64_t, OwnProofBreaksSlot>::Set(HostThreadSlot<std::uint64_t, OwnProofBreaksSlot>::Get() + 1);
+}
+
+void breakProofSerial(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || (address + bytes - 1) / ProofBlockBytes - address / ProofBlockBytes >= ProofSlotCount) {
+        breakProofSerial();
+        return;
+    }
+    for (auto block = address / ProofBlockBytes; block <= (address + bytes - 1) / ProofBlockBytes; ++block) proofSlots[block % ProofSlotCount].fetch_add(1, std::memory_order_acq_rel);
     proofSerial.fetch_add(1, std::memory_order_acq_rel);
     HostThreadSlot<std::uint64_t, OwnProofBreaksSlot>::Set(HostThreadSlot<std::uint64_t, OwnProofBreaksSlot>::Get() + 1);
 }
@@ -2876,6 +2990,16 @@ void breakProofSerial() {
 
 std::uint64_t ProofSerial() {
     return proofSerial.load(std::memory_order_acquire);
+}
+
+std::uint64_t ProofStamp(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return wideProof.load(std::memory_order_acquire);
+    const auto first = address / ProofBlockBytes;
+    const auto last = (address + bytes - 1) / ProofBlockBytes;
+    if (last - first >= ProofSlotCount) return proofSerial.load(std::memory_order_acquire);
+    auto stamp = wideProof.load(std::memory_order_acquire);
+    for (auto block = first; block <= last; ++block) stamp += proofSlots[block % ProofSlotCount].load(std::memory_order_acquire);
+    return stamp;
 }
 
 std::uint64_t OwnProofBreaks() {
@@ -2889,7 +3013,7 @@ void BreakProofs(StoreSite site) {
 
 void BreakProofs(std::uint64_t address, std::size_t bytes, StoreSite site) {
     if (DigestEpochMemo() != DigestMemoMode::Off) noteStoreOver(address, bytes, site);
-    breakProofSerial();
+    breakProofSerial(address, bytes);
 }
 
 void NoteGuestSignal() {
@@ -3265,6 +3389,7 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
 
 bool WriteWatched() {
     auto& tracker = Tracker();
+    if (tracker.initializedAtomic.load(std::memory_order_acquire)) return tracker.watchedAtomic.load(std::memory_order_acquire);
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     return tracker.watched;
@@ -3329,6 +3454,9 @@ void RewatchedBlocks(std::uint64_t address, std::size_t bytes, std::span<const s
 bool Watched(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
+    if (tracker.initializedAtomic.load(std::memory_order_acquire)) {
+        return tracker.watchedAtomic.load(std::memory_order_acquire) && tracker.covers(address, bytes);
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     return tracker.watched && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address && tracker.covers(address, bytes);
@@ -3384,16 +3512,33 @@ bool SweepSubscription(const WriteSubscription& subscription) {
 }
 
 bool UnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
-    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return false;
+        if (tracker.maxRefusedGeneration.load(std::memory_order_acquire) <= generation && tracker.unchangedAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation)) return true;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
-    if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return false;
+    if (!tracker.watched || !tracker.covers(address, bytes)) return false;
     return tracker.rangeUnchanged(address, bytes, generation);
 }
 
 bool UnchangedSinceAll(std::span<const UnchangedQuery> queries) {
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire)) return false;
+        const auto maxRefused = tracker.maxRefusedGeneration.load(std::memory_order_acquire);
+        bool allFast = true;
+        for (const auto& [address, bytes, generation] : queries) {
+            if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || !tracker.covers(address, bytes)) return false;
+            if (maxRefused > generation || !tracker.unchangedAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation)) {
+                allFast = false;
+                break;
+            }
+        }
+        if (allFast) return true;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched) return false;
@@ -3418,7 +3563,19 @@ std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, s
 }
 
 bool UnchangedCommittedSince(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t generation) {
+    if (generation == 0) return false;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr && tracker.maxRefusedGeneration.load(std::memory_order_acquire) <= generation && !tracker.hasUnstampedStores.load(std::memory_order_acquire)) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire)) return false;
+        bool ok = true;
+        for (const auto& [begin, end] : ranges) {
+            if (end <= begin || !tracker.covers(begin, static_cast<std::size_t>(end - begin)) || !tracker.unchangedAtomic(table, tracker.blockOf(begin), tracker.blockOf(end - 1), generation)) {
+                ok = false;
+                break;
+            }
+        }
+        return ok;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0) return false;
@@ -3443,20 +3600,20 @@ static GuestAllocations::Lease::Ranges pinStoreRanges(std::uint64_t address, std
 
 class OpenStore {
 public:
-    OpenStore(std::uint64_t address, std::size_t bytes, bool breakWhenStored) : breakWhenStored(breakWhenStored), token(open(address, bytes)) {}
+    OpenStore(std::uint64_t address, std::size_t bytes, bool breakWhenStored) : address(address), bytes(bytes), breakWhenStored(breakWhenStored), token(open(address, bytes)) {}
     ~OpenStore() {
         if (token != 0) {
             storeSiteBumps[static_cast<std::size_t>(StoreSite::Driver)].fetch_add(1, std::memory_order_relaxed);
             GuestArena::GuestArenaEndWrite_nid_no_patch(token);
         }
-        if (breakWhenStored) breakProofSerial();
+        if (breakWhenStored) breakProofSerial(address, bytes);
     }
     OpenStore(const OpenStore&) = delete;
     OpenStore& operator=(const OpenStore&) = delete;
 
 private:
     static std::uint64_t open(std::uint64_t address, std::size_t bytes) {
-        breakProofSerial();
+        breakProofSerial(address, bytes);
         if (DigestEpochMemo() == DigestMemoMode::Off) return 0;
         storeSiteBumps[static_cast<std::size_t>(StoreSite::Driver)].fetch_add(1, std::memory_order_relaxed);
         bool ranged = false;
@@ -3465,6 +3622,8 @@ private:
         return token;
     }
 
+    std::uint64_t address;
+    std::size_t bytes;
     bool breakWhenStored;
     std::uint64_t token;
 };
@@ -3638,7 +3797,15 @@ std::uint64_t MarkPossiblyWritten(std::uint64_t address, std::size_t bytes, std:
 }
 
 bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return true;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return true;
+#ifdef _WIN32
+        if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(address, bytes)) return true;
+#endif
+        if (tracker.unchangedAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation)) return false;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return true;
@@ -3649,7 +3816,12 @@ bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generati
 }
 
 bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return true;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return true;
+        if (tracker.unchangedAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation)) return false;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return true;
@@ -3703,8 +3875,8 @@ bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, 
 
 std::uint64_t TrackerGeneration() {
     auto& tracker = Tracker();
-    // Under the mutex: a collect bumps the generation before its walk, and a walk still running
-    // when the value is read absorbs stores made after it with a stamp not newer than the value.
+    const auto stable = tracker.stable.load(std::memory_order_acquire);
+    if (tracker.activeLocks.load(std::memory_order_acquire) == 0 && tracker.generation.load(std::memory_order_acquire) == stable) return stable;
     const auto lock = lockTracker(tracker);
     return tracker.generation;
 }
@@ -3716,10 +3888,32 @@ void AdvanceTrackerGenerationForTest(std::uint64_t generation) {
 }
 
 std::uint64_t NewestStamp(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr && !tracker.hasUnstampedStores.load(std::memory_order_acquire)) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire)) return 0;
+        auto first = address;
+        auto end = address + bytes;
+#ifdef _WIN32
+        first = std::max<std::uint64_t>(first, tracker.base);
+        end = std::min<std::uint64_t>(end, tracker.base + tracker.size);
+#else
+        end = std::min<std::uint64_t>(end, WriteTracker::LeafCount * WriteTracker::LeafBlocks * WriteBlockBytes);
+#endif
+        return first >= end ? 0 : tracker.newestStampAtomic(table, tracker.blockOf(first), tracker.blockOf(end - 1));
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
-    return bytes == 0 ? 0 : tracker.newestStamp(address, address + bytes);
+    return tracker.newestStamp(address, address + bytes);
+}
+
+std::uint64_t MaxBlockStamp(std::uint64_t address, std::size_t bytes) {
+    constexpr auto unknown = std::numeric_limits<std::uint64_t>::max();
+    if (bytes == 0 || bytes > unknown - address) return unknown;
+    auto& tracker = Tracker();
+    const auto* table = tracker.leafTable.load(std::memory_order_acquire);
+    if (table == nullptr || !tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return unknown;
+    return std::max(tracker.maxRefusedGeneration.load(std::memory_order_acquire), tracker.newestStampAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1)));
 }
 
 #ifdef _WIN32
@@ -3798,8 +3992,12 @@ bool CpuWroteSince(std::uint64_t address, std::size_t bytes, std::uint64_t gener
 }
 
 bool UnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
-    if (bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    if (generation == 0u || bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return false;
+        if (tracker.maxRefusedGeneration.load(std::memory_order_acquire) <= generation && tracker.cpuAndStoredUnchangedAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation)) return true;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
@@ -3816,8 +4014,12 @@ bool CpuUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std:
 }
 
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
-    if (bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    if (generation == 0u || bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return false;
+        if (tracker.maxRefusedGeneration.load(std::memory_order_acquire) <= generation && tracker.cpuAndStoredUnchangedAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation)) return true;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
@@ -3825,7 +4027,12 @@ bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, st
 }
 
 bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return false;
+        return !tracker.unchangedAtomic(table, tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation);
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return false;
@@ -3841,7 +4048,29 @@ bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std
     std::fill(changed.begin(), changed.end(), BlockWritten);
     std::fill(cpu.begin(), cpu.end(), std::uint8_t{1});
     if (observedGeneration != nullptr) *observedGeneration = 0;
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& tracker = Tracker();
+    if (const auto* table = tracker.leafTable.load(std::memory_order_acquire); table != nullptr) {
+        if (!tracker.watchedAtomic.load(std::memory_order_acquire) || !tracker.covers(address, bytes)) return false;
+        const auto observed = tracker.generation.load(std::memory_order_acquire);
+        const auto first = tracker.blockOf(address);
+        const auto last = tracker.blockOf(address + bytes - 1);
+        for (auto block = first; block <= last; ++block) {
+            const auto k = block - first;
+            if (k >= generations.size() || k >= changed.size()) break;
+            const auto generation = generations[k];
+            const auto* leaf = table[block / WriteTracker::LeafBlocks].load(std::memory_order_acquire);
+            const auto slot = block % WriteTracker::LeafBlocks;
+            const auto stamp = leaf != nullptr ? leaf->blocks[slot].load(std::memory_order_acquire) : 0;
+            changed[k] = generation == 0 || stamp > generation ? BlockWritten : BlockUnchanged;
+            if (k < cpu.size()) {
+                const auto cpuStamp = leaf != nullptr ? leaf->cpuBlocks[slot].load(std::memory_order_acquire) : 0;
+                cpu[k] = generation == 0 || cpuStamp > generation ? 1 : 0;
+            }
+        }
+        if (observedGeneration != nullptr) *observedGeneration = observed;
+        return true;
+    }
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || bytes == 0 || !tracker.covers(address, bytes)) return false;

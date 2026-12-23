@@ -366,6 +366,7 @@ public:
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
     static bool AnyPendingInside(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static bool PendingClear(std::uint64_t address, std::size_t bytes);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyLiveOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
