@@ -314,7 +314,7 @@ int* APS5_VABI __error_nid_postfix() {
     std::abort();
 }
 
-[[noreturn]] void __stack_chk_fail_nid_postfix() {
+[[noreturn]] void APS5_VABI __stack_chk_fail_nid_postfix() {
     GuestStackChkFail_nid_no_patch();
 }
 
