@@ -6,6 +6,10 @@ if(BUILD_TESTING)
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_KEYS_FILL_CLEAR=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_dcc_keys_writer_trace PROPERTIES
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TRACE_DCC_KEYS=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_sampled_single_key_view COMMAND agc_driver_dcc_keys_first_write_tests --sampled-single-key-view)
+    add_test(NAME agc_driver_sampled_single_key_snapshot COMMAND agc_driver_dcc_keys_first_write_tests --sampled-single-key-snapshot)
+    set_tests_properties(agc_driver_sampled_single_key_view agc_driver_sampled_single_key_snapshot PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_dcc_keys_rewrite_after_memo COMMAND agc_driver_dcc_keys_first_write_tests --rewrite-after-memo)
     add_test(NAME agc_driver_dcc_keys_rewrite_after_refresh_proof COMMAND agc_driver_dcc_keys_first_write_tests --rewrite-after-refresh-proof)
     add_test(NAME agc_driver_dcc_keys_rewrite_after_epoch_proof COMMAND agc_driver_dcc_keys_first_write_tests --rewrite-after-epoch-proof)
@@ -40,7 +44,7 @@ if(BUILD_TESTING)
         endif()
     endforeach()
     if(WIN32)
-        set_tests_properties(agc_driver_storage_dcc_single_component_clear agc_driver_storage_dcc_uncompressed_alias agc_driver_dcc_keys_writer_trace agc_driver_dcc_keys_rewrite_after_memo agc_driver_dcc_keys_rewrite_after_refresh_proof agc_driver_dcc_keys_rewrite_after_epoch_proof agc_driver_dcc_keys_rewrite_after_epoch_proof_committer agc_driver_dcc_keys_partial_rewrite_keeps_store agc_driver_dcc_keys_write_beside_keys_keeps_store agc_driver_dcc_keys_rewrite_to_register_clear agc_driver_dcc_keys_rounded_extent_clear_proof agc_driver_dcc_keys_rounded_extent_clear_proof_8_byte PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_storage_dcc_single_component_clear agc_driver_storage_dcc_uncompressed_alias agc_driver_dcc_keys_writer_trace agc_driver_sampled_single_key_view agc_driver_sampled_single_key_snapshot agc_driver_dcc_keys_rewrite_after_memo agc_driver_dcc_keys_rewrite_after_refresh_proof agc_driver_dcc_keys_rewrite_after_epoch_proof agc_driver_dcc_keys_rewrite_after_epoch_proof_committer agc_driver_dcc_keys_partial_rewrite_keeps_store agc_driver_dcc_keys_write_beside_keys_keeps_store agc_driver_dcc_keys_rewrite_to_register_clear agc_driver_dcc_keys_rounded_extent_clear_proof agc_driver_dcc_keys_rounded_extent_clear_proof_8_byte PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

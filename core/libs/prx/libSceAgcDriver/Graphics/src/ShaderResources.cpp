@@ -975,6 +975,11 @@ bool ClearedViewEnabled() {
     return !disabled;
 }
 
+bool SingleKeyViewEnabled(const GuestTextureResource& resource, std::size_t bytes) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoSampledSingleKeyViews) || RuntimeSwitches::Set(RuntimeSwitch::NoGpuSingleKeys)) return false;
+    return ClearedViewEnabled() && SingleKeysReadable(resource) && GuestMemory::Watched(resource.baseAddress, bytes);
+}
+
 std::optional<VkClearColorValue> SampledClearColor(const Context& context, const GuestTextureResource& resource, DccKeys keys, bool depthCompare) {
     if (depthCompare || !IsDccClear(keys) || keys == DccKeys::ClearRegister) return std::nullopt;
     if (IsBlockCompressed(resource.format) || IsRepackedTextureFormat(resource.format) || SrgbExpandsToRgba8(context, resource.format)) return std::nullopt;
@@ -1678,6 +1683,13 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     }
     if (flushAsked) scanned.reset();
     if (!keys.has_value()) keys = scanKeys();
+    if (source == nullptr && *keys == DccKeys::ClearSingle && !residentDepth16 && !depthCompare && !layerRows && !residentLevels && !blockCopy && !srgbExpand && SingleKeyViewEnabled(resource, bytes) && (SampledFromStorageEligible(context, resource, guestBytes) || ImportGpuWrittenSampledSurface(context, resource, guestBytes))) {
+        auto candidate = sampledStorageSource(context, resource, guestBytes);
+        generation = GuestMemory::CollectWrites(address, bytes);
+        scanned.reset();
+        keys = scanKeys();
+        if (candidate != nullptr && *keys == DccKeys::ClearSingle && candidate->UploadedKeys() == *keys && candidate->Descriptor().dccAddress == resource.dccAddress && Texture::CanCopyFrom(*candidate, resource) && GuestMemory::UnchangedSince(address, bytes, candidate->GenerationFor(address, bytes))) source = std::move(candidate);
+    }
     const bool slabbed = source == nullptr && generation == 0 && *keys == DccKeys::Uncompressed && resource.dccAddress == 0 && !depthCompare && !srgbExpand && resource.dimension == TextureDimension::k3D;
     if (disabled) {
         if (source != nullptr && depthCompare) {

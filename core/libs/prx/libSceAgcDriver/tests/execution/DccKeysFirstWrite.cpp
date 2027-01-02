@@ -1609,6 +1609,96 @@ void RunSingleKeysSampled(AgcDriver::VulkanDevice& device, std::uint8_t* block, 
     sample(0u, "after the first texel of the block changed");
 }
 
+int RunSampledSingleKeyView(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock, bool views) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    constexpr std::size_t CopyBytes = 256;
+    constexpr std::uint32_t One = 0x3f800000u;
+    struct Uploads {
+        std::uint64_t direct;
+        std::uint64_t cleared;
+    };
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    auto* source = block + CopiedKeysOffset;
+    auto* output = reinterpret_cast<std::uint32_t*>(outputBlock);
+    const auto surface = AddressOf(texels);
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    const auto second = layout.Offset(1, 0);
+    const auto first = second / CopyBytes * CopyBytes;
+    Require(first != second, "sampled comp-to-single view: the sampled texel is the first of its block");
+    std::memset(texels, 0x00, SurfaceBytes);
+    std::memset(texels + first, 0xff, 4);
+    std::memset(source, 0x00, CopyBytes);
+    std::memset(source, 0xff, 4);
+    std::memset(keys, 0x10, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = TextureDescriptor(texels, keys);
+    const auto results = BufferDescriptor(output, Threads * 16u);
+    std::vector<std::uint32_t> sampleData(24, 0u);
+    std::copy(results.begin(), results.end(), sampleData.begin());
+    std::copy(texture.begin(), texture.end(), sampleData.begin() + 4);
+    std::copy(PointSampler.begin(), PointSampler.end(), sampleData.begin() + 12);
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    std::vector<std::uint32_t> copyData(16, 0u);
+    const auto from = BufferDescriptor(source, CopyBytes);
+    const auto to = BufferDescriptor(texels + first, CopyBytes);
+    std::copy(from.begin(), from.end(), copyData.begin());
+    std::copy(to.begin(), to.end(), copyData.begin() + 4);
+    struct Restore {
+        bool set;
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::NoSampledSingleKeyViews, set); }
+    } restore{RuntimeSwitches::Set(RuntimeSwitch::NoSampledSingleKeyViews)};
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSampledSingleKeyViews, !views);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Require(AgcDriver::Graphics::HostImportFor(device.graphicsContext(), surface, SurfaceBytes) != nullptr, "sampled comp-to-single view: the surface is not imported");
+    if (!AgcDriver::GuestMemory::Watched(surface, SurfaceBytes)) {
+        std::puts("host imports are compared, not watched: the sampled comp-to-single view is not tested");
+        return VulkanTestSkipped;
+    }
+    const auto sample = [&](std::uint32_t expected, const char* when, const Uploads* uploads) {
+        std::fill(output, output + Threads * 4u, 0xdeadbeefu);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto before = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+        const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+        Dispatch(device, SampleSecondTexelCode, sampleData, false);
+        const auto waited = AgcDriver::Graphics::Recorder::ThreadHookWaits() - waits;
+        const auto& after = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
+        const auto added = [&](LookupOutcomes::Kind kind) { return static_cast<unsigned long long>(after[kind] - before[kind]); };
+        device.WaitIdle();
+        char message[320];
+        std::snprintf(message, sizeof(message), "sampled comp-to-single keys %s, views %s: %llu hook waits, %llu direct, %llu cleared and %llu CPU image uploads, %llu snapshots", when, views ? "on" : "off", static_cast<unsigned long long>(waited), added(LookupOutcomes::UploadDirect), added(LookupOutcomes::UploadClear), added(LookupOutcomes::UploadCpu), added(LookupOutcomes::SampledMadeSnapshot));
+        std::puts(message);
+        if (uploads != nullptr && views) Require(waited == 0 && added(LookupOutcomes::UploadDirect) == uploads->direct && added(LookupOutcomes::UploadClear) == uploads->cleared && added(LookupOutcomes::UploadCpu) == 0 && added(LookupOutcomes::SampledMadeSnapshot) == 0, message);
+        else if (uploads != nullptr) Require(added(LookupOutcomes::UploadDirect) == 0 && added(LookupOutcomes::UploadClear) == 0 && added(LookupOutcomes::SampledMadeSnapshot) == 1, message);
+        for (std::uint32_t index = 0; index < Threads * 4u; ++index) {
+            char texel[256];
+            std::snprintf(texel, sizeof(texel), "sampled comp-to-single keys %s, views %s: component %u of thread %u is 0x%08x, expected 0x%08x", when, views ? "on" : "off", index % 4u, index / 4u, output[index], expected);
+            Require(output[index] == expected, texel);
+        }
+    };
+    constexpr Uploads Expanded{1, 0};
+    constexpr Uploads Cleared{0, 1};
+    sample(One, "over blocks of two colours", &Expanded);
+    std::memset(texels + first, 0x00, 4);
+    sample(0u, "over blocks of one colour", &Cleared);
+    Dispatch(device, CopyKeysCode, copyData, false);
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr && recorder->PendingWriteOverlaps(surface, SurfaceBytes), "sampled comp-to-single view: the block's writer is not pending before the sampling");
+    sample(One, "behind a GPU writer", &Expanded);
+    std::memset(keys, 0xff, KeyBytes);
+    sample(0u, "after the keys became uncompressed", nullptr);
+    std::memset(keys, 0x10, KeyBytes);
+    sample(One, "after the keys became comp-to-single again", nullptr);
+    std::memset(texels + first, 0x00, 4);
+    sample(0u, "before an image write", nullptr);
+    Dispatch(device, WriteCode, writeData);
+    sample(One, "after an image write", nullptr);
+    RequireKeys(keys, 0xff, "sampled comp-to-single view: the keys after the image write");
+    return 0;
+}
+
 void RunSingleKeysOverPendingImage(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock) {
 #ifndef _WIN32
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -2362,6 +2452,19 @@ int main(int argc, char** argv) {
             }
             watched.emplace(true);
             return RunRoundedExtentClearProof(*device, watched->Data(), wide);
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--sampled-single-key-view" || std::string_view(argv[1]) == "--sampled-single-key-snapshot")) {
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("sampled comp-to-single view: no write watching: skipped");
+                return VulkanTestSkipped;
+            }
+#ifdef _WIN32
+            watched.emplace(true, true);
+#else
+            watched.emplace(true);
+#endif
+            block.emplace(false);
+            return RunSampledSingleKeyView(*device, watched->Data(), block->Data(), std::string_view(argv[1]) == "--sampled-single-key-view");
         }
         if (argc == 2) {
             const auto mode = std::find_if(KeyWriteModes.begin(), KeyWriteModes.end(), [&](const KeyWriteMode& entry) { return entry.name == argv[1]; });
