@@ -1517,6 +1517,7 @@ struct LateStore {
 struct PlaneObserver {
     std::uint8_t* plane = nullptr;
     PlaneReads reads;
+    std::size_t notes = 0;
     std::optional<LateStore> late;
 };
 
@@ -1539,11 +1540,21 @@ void ObservePlaneRead(std::uint64_t address, std::size_t bytes) {
     StoreTrackedUnit(planeObserver->plane, late.unit, late.depth);
 }
 
+void ObservePlaneNote(std::uint64_t address) {
+    if (address != static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planeObserver->plane))) return;
+    ++planeObserver->notes;
+    if (!planeObserver->late.has_value()) return;
+    const auto late = *planeObserver->late;
+    planeObserver->late.reset();
+    StoreTrackedUnit(planeObserver->plane, late.unit, late.depth);
+}
+
 class TrackedPlane {
 public:
     TrackedPlane(AgcDriver::VulkanDevice& device, std::uint8_t* plane, std::span<std::uint32_t> output, std::string name, bool imported) : device(device), plane(plane), output(output), name(std::move(name)) {
         planeObserver = &observer;
         observer.plane = plane;
+        if (noted) AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(&ObservePlaneNote);
         AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
         for (std::size_t unit = 0; unit < TrackedUnits; ++unit) loads.push_back(CompileLoad(device, plane, shape, 0, output, false, static_cast<std::uint32_t>(unit * 128u)));
         DrawDepth(device, Address(), TrackedExtent, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true);
@@ -1558,6 +1569,7 @@ public:
 
     ~TrackedPlane() {
         AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+        AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(nullptr);
         planeObserver = nullptr;
     }
 
@@ -1581,12 +1593,18 @@ public:
         AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
         AgcDriver::Graphics::SharedResourceCache().Clear();
         observer.reads.clear();
+        observer.notes = 0;
         DispatchLoad(device, loads.front(), shape, output);
         Require(!observer.late.has_value(), name + ": the late store did not land during the bind");
     }
 
     void ExpectReads(const std::vector<std::size_t>& units, const std::string& what) {
         Bind();
+        if (noted) {
+            Require(observer.reads.empty(), name + ": " + what + " read the watched plane " + std::to_string(observer.reads.size()) + " times");
+            Require((observer.notes != 0u) == !units.empty(), name + ": " + what + " noted " + std::to_string(observer.notes) + " due copies for " + std::to_string(units.size()) + " written units");
+            return;
+        }
         PlaneReads reads;
         if (std::getenv("APS5_NO_DEPTH_UNIT_READ") != nullptr) {
             if (!units.empty()) reads.emplace_back(0u, TrackedPlaneBytes);
@@ -1630,6 +1648,7 @@ private:
     PlaneObserver observer;
     std::vector<ShaderRecompiler::RecompileResult> loads;
     TrackedDepths expected{};
+    const bool noted = std::getenv("APS5_NO_DEPTH_RELOAD_DEFER") == nullptr;
 };
 
 bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::span<std::uint32_t> output, bool imported) {

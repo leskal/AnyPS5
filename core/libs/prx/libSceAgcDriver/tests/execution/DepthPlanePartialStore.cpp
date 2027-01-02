@@ -5,9 +5,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -125,6 +127,27 @@ DepthPlaneStoreStatistics Since(const DepthPlaneStoreStatistics& before) {
     difference.units = now.units - before.units;
     difference.bytes = now.bytes - before.bytes;
     return difference;
+}
+
+int FailedCollects = 0;
+
+void CountFailedCollect(int point) {
+    if (point == 2 && --FailedCollects == 0) AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+}
+
+struct ReloadNotes {
+    float* plane = nullptr;
+    std::size_t count = 0;
+    bool store = false;
+};
+
+ReloadNotes reloadNotes;
+
+void CountReloadNote(std::uint64_t address) {
+    if (address != reinterpret_cast<std::uintptr_t>(reloadNotes.plane)) return;
+    if (reloadNotes.count++ != 0 || !reloadNotes.store) return;
+    FillUnit(reloadNotes.plane, 2, 1.0f);
+    FillUnit(reloadNotes.plane, 3, 0.25f);
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> ReadStart(AgcDriver::VulkanDevice& device, std::uint64_t base) {
@@ -391,6 +414,111 @@ int main(int argc, char** argv) {
             device->WaitIdle();
             for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.25f, UnitTexels, "a CPU store made after the idle flush returned was overwritten by its depth plane store");
             std::puts("depth plane CPU store after idle flush test passed");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--drawn-over-stored-plane-partial-unwatch") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            constexpr std::size_t DrawnUnits = 3;
+            const auto writeDepth = [&](float value, std::uint32_t rows) {
+                return draw(depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = value, .maxDepth = value, .scissor = VkRect2D{{0, 0}, {PlaneWidth, rows}}});
+            };
+            Fill(plane, 1.0f);
+            Require(writeDepth(0.75f, PlaneHeight) == PlaneTexels, "the draw before the store for sampling did not cover the plane");
+            {
+                const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes, AgcDriver::Graphics::DepthPlaneScope::Whole, AgcDriver::Graphics::PublishScope::None).empty(), "the store for sampling stored no depth unit");
+            }
+            if (!AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            const bool shadowed = AgcDriver::Graphics::AnyShadowedOverlaps(base, PlaneBytes);
+            if (!shadowed) std::puts("the store for sampling reached guest memory at once here: a stored unit that is not published yet is not exercised");
+            Require(writeDepth(0.25f, 128u) == DrawnUnits * UnitTexels, "the draw after the store for sampling did not cover the first three units");
+            AgcDriver::GuestMemory::Unwatch(base + 5u * Block, Block);
+            Require(!AgcDriver::GuestMemory::Watched(base, PlaneBytes) && AgcDriver::GuestMemory::Watched(base, 5u * Block), "only the last unit was to leave the write watch");
+            Require(!shadowed || AgcDriver::Graphics::AnyShadowedOverlaps(base, DrawnUnits * Block), "the drawn units were published with the unit that left the write watch");
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            for (int round = 0; round < 2; ++round) {
+                const auto behind = draw(depth, {});
+                Require(behind == PlaneTexels - DrawnUnits * UnitTexels, "after another unit left the write watch, " + std::to_string(behind) + " texels lie behind depth 0.5 instead of " + std::to_string(PlaneTexels - DrawnUnits * UnitTexels));
+            }
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes));
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, unit < DrawnUnits ? 0.25f : 0.75f, Texels(unit), "the plane drawn after the store for sampling");
+            std::puts("depth plane drawn over its store with another unit out of the write watch tests passed");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--drawn-over-stored-plane-failed-collect") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            const auto writeDepth = [&](float value) {
+                Require(draw(depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = value, .maxDepth = value}) == PlaneTexels, "a depth draw around the store for sampling did not cover the plane");
+            };
+            Fill(plane, 1.0f);
+            writeDepth(0.75f);
+            {
+                const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes, AgcDriver::Graphics::DepthPlaneScope::Whole, AgcDriver::Graphics::PublishScope::None).empty(), "the store for sampling stored no depth unit");
+            }
+            if (!AgcDriver::GuestMemory::Watched(base, PlaneBytes) || !AgcDriver::Graphics::AnyShadowedOverlaps(base, PlaneBytes)) return VulkanTestSkipped;
+            writeDepth(0.25f);
+            Require(AgcDriver::Graphics::AnyShadowedOverlaps(base, PlaneBytes), "the stored units were published by the draw over them");
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            {
+                const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                FailedCollects = 2;
+                AgcDriver::GuestMemory::SetObservationHookForTest(CountFailedCollect);
+                AgcDriver::GuestMemory::SetObservationFailureForTest(true);
+                const auto stores = AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes);
+                AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+                AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+                Require(FailedCollects <= 0, "the whole-plane collect did not fail");
+                Require(!stores.empty(), "the depth drawn after the store for sampling was dropped when the collect of the whole plane failed");
+            }
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.25f, Texels(unit), "the plane drawn after the store for sampling, with a failed collect");
+            std::puts("depth plane drawn over its store with a failed collect tests passed");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--reload-")) {
+            const std::string_view mode(argv[1]);
+            const bool noted = mode != "--reload-copied";
+            const bool stores = mode == "--reload-stored-during";
+            const bool partly = mode == "--reload-partial-unwatch";
+            Require(mode == "--reload-noted" || mode == "--reload-copied" || stores || partly, "unknown mode " + std::string(mode));
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoDepthReloadDefer, !noted);
+            const auto expect = [&](std::size_t texels, const std::string& when) {
+                const auto behind = draw(depth, {});
+                Require(behind == texels, when + ", " + std::to_string(behind) + " texels lie behind depth 0.5 instead of " + std::to_string(texels));
+            };
+            Fill(plane, 1.0f);
+            expect(PlaneTexels, "after the first load of the plane");
+            if (!AgcDriver::GuestMemory::Watched(base, PlaneBytes)) {
+                std::puts("the plane left the write watch when it was bound: its reload is not tested");
+                return VulkanTestSkipped;
+            }
+            FillUnit(plane, 2, 0.25f);
+            auto left = PlaneTexels - Texels(stores ? 3u : 2u);
+            reloadNotes = {plane, 0, stores};
+            AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(&CountReloadNote);
+            expect(left, "after the guest wrote one unit");
+            AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(nullptr);
+            Require(noted == (reloadNotes.count != 0u), "the reload of a watched plane noted " + std::to_string(reloadNotes.count) + " due copies with the notes " + (noted ? "on" : "off"));
+            Require(!stores || reloadNotes.count >= 2u, "the plane was not loaded again for the store that came during its reload");
+            Require(AgcDriver::GuestMemory::Watched(base, PlaneBytes), "the plane left the write watch during its reload");
+            AgcDriver::GuestMemory::Unwatch(partly ? base + 2u * Block : base, partly ? Block : PlaneBytes);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            const auto refreshes = AgcDriver::Graphics::StorageTexture::OwnRefreshWork();
+            expect(left, "after the reloaded plane left the write watch");
+            Require(partly || AgcDriver::Graphics::StorageTexture::OwnRefreshWork() == refreshes, "the copy of the reloaded plane differs from guest memory");
+            FillUnit(plane, 2, stores ? 0.25f : 1.0f);
+            left = stores ? left - UnitTexels : left + UnitTexels;
+            expect(left, "after the guest wrote the reloaded unit outside the write watch");
+            FillUnit(plane, 4, 0.25f);
+            left -= Texels(4);
+            expect(left, "after the guest wrote another unit");
+            std::puts("depth plane reload tests passed");
             return 0;
         }
 
